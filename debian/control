@@ -1,0 +1,29 @@
+Source: xvcd-rs
+Section: electronics
+Priority: optional
+Maintainer: Lothar Rubusch <l.rubusch@gmail.com>
+Build-Depends: debhelper-compat (= 13),
+               cargo,
+               rustc (>= 1.85~)
+Standards-Version: 4.7.0
+Rules-Requires-Root: no
+Homepage: https://github.com/Rubusch/xvcd-rs
+
+Package: xvcd-rs
+Architecture: any
+# ${shlibs:Depends} is filled by dpkg-shlibdeps on a native build. For a cross
+# build (dpkg-buildpackage -a<arch>) it stays empty, so the three runtime
+# libraries the cargo-produced binary links against (libc.so.6, libm.so.6,
+# libgcc_s.so.1) are named here; the version matches the highest glibc symbol
+# version referenced by the binary.
+Depends: ${shlibs:Depends}, ${misc:Depends}, libc6 (>= 2.34), libgcc-s1 (>= 4.5)
+Description: Xilinx Virtual Cable (XVC) daemon for FTDI JTAG adapters
+ xvcd-rs exposes a JTAG chain wired to a local FTDI MPSSE adapter
+ (FT2232H, FT4232H) over TCP using the Xilinx Virtual Cable protocol
+ (getinfo / settck / shift). Vivado, xsdb or any other XVC client can
+ then drive the remote chain as if the cable were attached locally.
+ .
+ Written entirely in Rust, so there is no C library to port and no extra C
+ toolchain needed on the JTAG host. Supports hardware clock scaling via
+ settck, startup GPIO initialization for baseboards with a JTAG multiplexer,
+ and a slow bitbang fallback.

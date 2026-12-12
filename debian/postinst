@@ -1,0 +1,27 @@
+#!/bin/sh
+# xvcd-rs is installed *running* but *not enabled*:
+#
+#   * dh_installsystemd is called with --no-enable, so no boot-time symlink is
+#     created (enabling stays an explicit operator decision),
+#   * and because of that the generated deb-systemd-invoke call deliberately
+#     does nothing - it refuses to start a unit that is not enabled ("... is a
+#     disabled or a static unit, not starting it.").
+#
+# Starting without enabling is the intended default for a JTAG daemon: it should
+# serve for as long as the host is up, but it must not silently come back after
+# a reboot, where the JTAG host may need to be in a known state.
+#
+# The debhelper snippets are inserted at the marker line below, i.e. before
+# this, so systemd already knows the new unit file when the start runs.
+set -e
+
+#DEBHELPER#
+
+if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+	# Never fail the installation because the adapter is missing, busy, or the
+	# arguments in the drop-in are wrong: the operator can fix those and start
+	# the service by hand, and the package is installed correctly either way.
+	systemctl start xvcd-rs.service || true
+fi
+
+exit 0

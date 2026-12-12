@@ -1,0 +1,38 @@
+[Unit]
+Description=xvcd-rs - Xilinx Virtual Cable (XVC) daemon for FTDI MPSSE adapters
+Documentation=https://github.com/Rubusch/xvcd-rs
+After=local-fs.target
+# The adapter must be enumerated before the daemon opens it. USB hot-plug is
+# handled by restarting the service (systemd does not wait for devices here),
+# e.g. `systemctl restart xvcd-rs` after plugging the adapter in.
+
+[Service]
+Type=simple
+# Board-specific arguments (adapter PID, MPSSE channel, mux GPIO init) belong in
+# a drop-in so that package upgrades never touch them:
+#
+#   sudo systemctl edit xvcd-rs
+#
+#   [Service]
+#   ExecStart=
+#   ExecStart=/usr/bin/xvcd-rs --pid 6011 --port 2542 --mode mpsse --channel 0 --init-gpio 1:0x20:0x20
+#
+# Default: FT2232H (USB PID 0x6010), MPSSE channel A, no mux initialisation.
+ExecStart=/usr/bin/xvcd-rs --port 2542 --mode mpsse --channel 0
+Environment=RUST_LOG=info
+# Bit-banged JTAG is timing sensitive, so keep the daemon out of the way of
+# ordinary load and restart it quickly if the adapter is unplugged.
+Nice=-19
+Restart=on-failure
+RestartSec=2
+# The daemon opens /dev/bus/usb directly, so it needs read/write access to the
+# adapter. Running as root is the simplest deployment; to run unprivileged, put
+# `User=`/`Group=` in a drop-in together with a udev rule granting access to
+# 0403:6010 / 0403:6011, use a port above 1024, and reset Nice= (a negative
+# nice value needs CAP_SYS_NICE).
+ProtectSystem=full
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

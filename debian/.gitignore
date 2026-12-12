@@ -1,0 +1,12 @@
+# debhelper build artifacts (dpkg-buildpackage run natively in-tree)
+*.debhelper/
+*.debhelper.log
+*.substvars
+*.deb
+*.udeb
+*.buildinfo
+*.changes
+.debs/
+files
+xvcd-rs/
+tmp/

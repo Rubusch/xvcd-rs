@@ -1,0 +1,96 @@
+#!/usr/bin/make -f
+# xvcd-rs packaging.
+#
+#   * the Rust crate lives in ./xvcd-rs (adjust CARGO_DIR if it moves to the
+#     repository root),
+#   * the systemd unit has a single source of truth: systemd/xvcd-rs.service,
+#     which is copied to debian/xvcd-rs.service at build time,
+#   * native and cross builds are both supported, e.g. on an amd64 host
+#         dpkg-buildpackage -us -uc -b -aarm64
+#     produces an arm64 package (Raspberry Pi OS 64-bit). Debian's GNU type
+#     (aarch64-linux-gnu) is not a Rust target triple, so DEB_HOST_ARCH is
+#     mapped below.
+
+CARGO_DIR := xvcd-rs
+
+include /usr/share/dpkg/architecture.mk
+
+export DEB_BUILD_MAINT_OPTIONS = hardening=+all
+
+# Debian architecture -> Rust target triple. Extend when you need more.
+ifeq ($(DEB_HOST_ARCH),amd64)
+  CARGO_TRIPLE := x86_64-unknown-linux-gnu
+else ifeq ($(DEB_HOST_ARCH),arm64)
+  CARGO_TRIPLE := aarch64-unknown-linux-gnu
+else ifeq ($(DEB_HOST_ARCH),armhf)
+  CARGO_TRIPLE := armv7-unknown-linux-gnueabihf
+else ifeq ($(DEB_HOST_ARCH),i386)
+  CARGO_TRIPLE := i586-unknown-linux-gnu
+else ifeq ($(DEB_HOST_ARCH),riscv64)
+  CARGO_TRIPLE := riscv64gc-unknown-linux-gnu
+else ifeq ($(DEB_HOST_ARCH),ppc64el)
+  CARGO_TRIPLE := powerpc64le-unknown-linux-gnu
+else ifeq ($(DEB_HOST_ARCH),s390x)
+  CARGO_TRIPLE := s390x-unknown-linux-gnu
+endif
+
+ifeq ($(DEB_BUILD_ARCH),$(DEB_HOST_ARCH))
+  CARGO_TARGET :=
+  CARGO_BUILD_DIR := $(CARGO_DIR)/target/release
+  CAN_RUN_TARGET_BINS := yes
+else
+  CARGO_TARGET := --target $(CARGO_TRIPLE)
+  CARGO_BUILD_DIR := $(CARGO_DIR)/target/$(CARGO_TRIPLE)/release
+  CAN_RUN_TARGET_BINS := no
+endif
+
+%:
+	dh $@
+
+# The top-level Makefile is a development convenience (it drives docker), so
+# dpkg's automatic targets must not use it; the overrides below pin the
+# dh_auto_* helpers that would otherwise pick the Makefile up.
+override_dh_auto_clean:
+
+# Configure needs network for the crate download; use `cargo vendor` plus
+# offline mode for archive or reproducible buildd builds. The first line fails
+# with a clear message if a cross build names an arch with no triple above.
+override_dh_auto_configure:
+	test -n '$(CARGO_TRIPLE)$(filter $(DEB_BUILD_ARCH),$(DEB_HOST_ARCH))' \
+	  || { echo "No Rust target triple known for Debian arch $(DEB_HOST_ARCH); add it to the mapping in debian/rules." >&2; exit 1; }
+	cd $(CARGO_DIR) && cargo fetch --locked
+
+override_dh_auto_build:
+	cd $(CARGO_DIR) && cargo build --release --locked --offline $(CARGO_TARGET)
+
+override_dh_auto_test:
+ifeq ($(CAN_RUN_TARGET_BINS),yes)
+	cd $(CARGO_DIR) && cargo test --release --locked --offline
+else
+	echo "Tests skipped: $(DEB_HOST_ARCH) binaries are not runnable on $(DEB_BUILD_ARCH)."
+endif
+
+override_dh_auto_install:
+	install -D -m 0755 $(CARGO_BUILD_DIR)/xvcd-rs \
+		debian/xvcd-rs/usr/bin/xvcd-rs
+
+# Install the upstream systemd unit. The service is started when the package is
+# installed but deliberately NOT enabled: whether xvcd-rs should come back after
+# a reboot is an operator decision (`systemctl enable xvcd-rs`), and a JTAG host
+# usually only wants the daemon while a debug session is running. Note that the
+# start itself is done by debian/postinst, since the generated
+# deb-systemd-invoke call refuses to start a unit that is not enabled.
+override_dh_installsystemd:
+	install -D -m 0644 systemd/xvcd-rs.service debian/xvcd-rs.service
+	dh_installsystemd --no-enable
+
+# dpkg-shlibdeps resolves shared library dependencies from the *target*
+# architecture's package database, which a cross build does not have. For a
+# cross build, leave the substitution variable empty and rely on the explicit
+# library dependencies in debian/control.
+override_dh_shlibdeps:
+ifeq ($(CAN_RUN_TARGET_BINS),yes)
+	dh_shlibdeps
+else
+	echo 'shlibs:Depends=' > debian/xvcd-rs.substvars
+endif
