@@ -2,6 +2,16 @@
 name = "xvcd-rs"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.85"
+description = """
+Xilinx Virtual Cable (XVC) daemon in pure Rust for FTDI MPSSE JTAG adapters
+(FT2232H, FT4232H) - serve a remote JTAG chain over TCP to Vivado or xsdb.
+"""
+license = "MIT"
+repository = "https://github.com/Rubusch/xvcd-rs"
+readme = "../README.md"
+keywords = ["xvc", "jtag", "ftdi", "mpsse", "embedded"]
+categories = ["hardware-support", "network-programming", "command-line-utilities"]
 
 [dependencies]
 byteorder = "1.5.0"
