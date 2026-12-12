@@ -24,6 +24,58 @@ pub struct CliArgs {
     /// Hardware channel port selection index (0 = Channel A, 1 = Channel B, etc.)
     #[arg(short, long, default_value = "0")]
     pub channel: u8,
+
+    /// Drive the low byte of an FTDI MPSSE port at startup.
+    /// Format: <interface>:<value>:<direction>, hex with optional 0x prefix
+    /// (interface is decimal, 0 = A, 1 = B). Repeatable. Example:
+    /// --init-gpio 1:0x20:0x20 drives BDBUS5 high as output on channel B
+    /// (board JTAG multiplexer select).
+    #[arg(long, value_name = "IFACE:VAL:DIR", value_parser = parse_init_gpio)]
+    pub init_gpio: Vec<crate::backend_mpsse::GpioInitSpec>,
+
+    /// Drive the high byte (ACBUS, FT2232 only) of an FTDI MPSSE port at
+    /// startup. Same IFACE:VAL:DIR format as --init-gpio; the high byte of
+    /// the JTAG interface's own port (ACBUS while JTAG runs on port A) is
+    /// addressed with IFACE = <channel>. Repeatable. Example:
+    /// --init-gpio-high 0:0x20:0x60 sets ACBUS5 high, ACBUS5/6 outputs.
+    #[arg(long, value_name = "IFACE:VAL:DIR", value_parser = parse_init_gpio_high)]
+    pub init_gpio_high: Vec<crate::backend_mpsse::GpioInitSpec>,
+}
+
+fn parse_init_gpio(s: &str) -> Result<crate::backend_mpsse::GpioInitSpec, String> {
+    parse_gpio_spec(s, false)
+}
+
+fn parse_init_gpio_high(s: &str) -> Result<crate::backend_mpsse::GpioInitSpec, String> {
+    parse_gpio_spec(s, true)
+}
+
+fn parse_gpio_spec(s: &str, high_byte: bool) -> Result<crate::backend_mpsse::GpioInitSpec, String> {
+    let parts: Vec<&str> = s.split(':').collect();
+    if parts.len() != 3 {
+        return Err(format!(
+            "Expected IFACE:VAL:DIR (e.g. 1:0x20:0x20), got '{}'",
+            s
+        ));
+    }
+    let interface = parts[0]
+        .parse::<u8>()
+        .map_err(|e| format!("Invalid interface '{}' (decimal 0 or 1): {}", parts[0], e))?;
+    let value = parse_hex_u8(parts[1])
+        .map_err(|e| format!("Invalid value '{}': {}", parts[1], e))?;
+    let direction = parse_hex_u8(parts[2])
+        .map_err(|e| format!("Invalid direction '{}': {}", parts[2], e))?;
+    Ok(crate::backend_mpsse::GpioInitSpec {
+        interface,
+        high_byte,
+        value,
+        direction,
+    })
+}
+
+fn parse_hex_u8(s: &str) -> Result<u8, std::num::ParseIntError> {
+    let clean = s.strip_prefix("0x").unwrap_or(s);
+    u8::from_str_radix(clean, 16)
 }
 
 fn parse_hex_u16(s: &str) -> Result<u16, String> {
@@ -158,5 +210,57 @@ mod tests {
     fn test_cli_invalid_mode_rejection() {
         let args = CliArgs::try_parse_from(["xvcd-rs", "--mode", "unknown_mode"]);
         assert!(args.is_err());
+    }
+
+    #[test]
+    fn test_cli_init_gpio_parsing() {
+        let args = CliArgs::try_parse_from([
+            "xvcd-rs",
+            "--init-gpio", "1:0x20:0x20",
+            "--init-gpio-high", "0:20:60",
+        ])
+        .expect("--init-gpio options should parse");
+
+        assert_eq!(args.init_gpio.len(), 1);
+        assert_eq!(
+            args.init_gpio[0],
+            crate::backend_mpsse::GpioInitSpec {
+                interface: 1,
+                high_byte: false,
+                value: 0x20,
+                direction: 0x20,
+            }
+        );
+        assert_eq!(args.init_gpio_high.len(), 1);
+        assert_eq!(
+            args.init_gpio_high[0],
+            crate::backend_mpsse::GpioInitSpec {
+                interface: 0,
+                high_byte: true,
+                value: 0x20,
+                direction: 0x60,
+            }
+        );
+    }
+
+    #[test]
+    fn test_cli_init_gpio_repeatable() {
+        let args = CliArgs::try_parse_from([
+            "xvcd-rs",
+            "--init-gpio", "1:0x20:0x20",
+            "--init-gpio", "1:0x00:0x10",
+        ])
+        .expect("repeated --init-gpio should parse");
+        assert_eq!(args.init_gpio.len(), 2);
+    }
+
+    #[test]
+    fn test_cli_init_gpio_rejection() {
+        // missing field
+        assert!(CliArgs::try_parse_from(["xvcd-rs", "--init-gpio", "1:0x20"]).is_err());
+        // non-numeric interface
+        assert!(CliArgs::try_parse_from(["xvcd-rs", "--init-gpio", "A:0x20:0x20"]).is_err());
+        // out of range byte value
+        assert!(CliArgs::try_parse_from(["xvcd-rs", "--init-gpio", "1:0x1FF:0x20"]).is_err());
     }
 }

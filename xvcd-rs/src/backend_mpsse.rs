@@ -74,34 +74,161 @@
 /// ==================================================================================
 
 use crate::xvc_server::JtagController;
-use ftdi_nusb::{FtdiDevice, mpsse::MpsseContext};
+use ftdi_nusb::blocking::FtdiDevice;
+use ftdi_nusb::mpsse::MpsseContext;
+use ftdi_nusb::Interface;
+use futures_lite::future::block_on;
 
 const MPSSE_CHUNK_BITS: u32 = 1024;
+
+/// One GPIO line programming step executed at startup
+/// (`--init-gpio` / `--init-gpio-high`).
+///
+/// Some boards route a JTAG multiplexer or similar control signal to spare
+/// FTDI GPIO pins instead of to the JTAG pins themselves. Since the daemon
+/// claims the JTAG interface exclusively, it has to drive those lines too,
+/// otherwise the mux keeps pointing at some other JTAG domain and the
+/// expected target chain is simply not visible on the cable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GpioInitSpec {
+    /// FTDI interface index the byte belongs to (0 = A, 1 = B).
+    pub interface: u8,
+    /// false: low byte of the MPSSE port (ADBUS/BDBUS, command 0x80),
+    /// true: high byte of the MPSSE port (ACBUS, command 0x81, FT2232 only).
+    pub high_byte: bool,
+    /// Pin levels to drive (bit set = output high).
+    pub value: u8,
+    /// Pin directions (bit set = output).
+    pub direction: u8,
+}
 
 pub struct FtdiMpsseBackend {
     device: Option<FtdiDevice>,
     mpsse: Option<MpsseContext>,
+    /// Handles to auxiliary interfaces programmed through GpioInitSpec.
+    /// They are kept open on purpose: closing them would release the USB
+    /// interface and let the system (or a subsequent open) reset the pin
+    /// latches that hold the board multiplexer in place.
+    _gpio_holds: Vec<(FtdiDevice, MpsseContext)>,
 }
 
 impl FtdiMpsseBackend {
-    pub async fn new(vid: u16, pid: u16, _channel_index: u8) -> Result<Self, String> {
-        log::info!("Initializing MPSSE Hardware Backend (VID: {:04x}, PID: {:04x})...", vid, pid);
+    pub async fn new(
+        vid: u16,
+        pid: u16,
+        channel_index: u8,
+        gpio_inits: Vec<GpioInitSpec>,
+    ) -> Result<Self, String> {
+        // --channel selects the FTDI interface (channel) that physically carries
+        // the JTAG signals. Multi-interface adapters (FT2232H/FT4232H) may wire
+        // JTAG to any port; the others can be attached to ftdi_sio for consoles.
+        let interface = match channel_index {
+            0 => Interface::A,
+            1 => Interface::B,
+            // No FTDI part has an MPSSE engine on channels C/D (FT4232H ports
+            // C/D are UART/FIFO only). Reject early with an explanation instead
+            // of letting shift transactions fail later with capture errors.
+            other => return Err(format!(
+                "Invalid MPSSE channel {} (MPSSE exists on channel 0 = A or 1 = B only)", other
+            )),
+        };
+
+        log::info!("Initializing MPSSE Hardware Backend (VID: {:04x}, PID: {:04x}, Channel: {})...", vid, pid, channel_index);
+
+        for spec in &gpio_inits {
+            if spec.interface > 1 {
+                return Err(format!(
+                    "Invalid --init-gpio interface {} (MPSSE GPIO exists on interface 0 = A or 1 = B only)",
+                    spec.interface
+                ));
+            }
+        }
 
         tokio::task::spawn_blocking(move || {
-            let mut device = FtdiDevice::open(vid, pid)
+            // Opening an FTDI interface performs a device-wide USB reset
+            // (ftdi-nusb from_device_info), which wipes MPSSE configuration
+            // AND the GPIO latches on every port of the chip. Therefore all
+            // interfaces must be opened first, auxiliary GPIO lines are
+            // programmed next, and the JTAG interface's MPSSE engine is
+            // (re-)initialized as the very last step so nothing resets it.
+            let mut device = FtdiDevice::open_with_interface(vid, pid, interface)
                 .map_err(|e| format!("Failed establishing FTDI device handle: {:?}", e))?;
 
-            let mpsse = MpsseContext::init(&mut device, 1_000_000)
+            // Auxiliary interfaces (distinct from the JTAG one) that GPIO
+            // specs refer to, opened but not yet programmed.
+            let mut aux_devices: Vec<(u8, FtdiDevice)> = Vec::new();
+            let aux_indexes: Vec<u8> = {
+                let mut v: Vec<u8> = gpio_inits
+                    .iter()
+                    .map(|s| s.interface)
+                    .filter(|i| *i != channel_index)
+                    .collect();
+                v.sort_unstable();
+                v.dedup();
+                v
+            };
+            for aux_index in aux_indexes {
+                let aux_interface = if aux_index == 0 { Interface::A } else { Interface::B };
+                let aux_device = FtdiDevice::open_with_interface(vid, pid, aux_interface)
+                    .map_err(|e| format!(
+                        "Failed establishing FTDI handle for --init-gpio interface {}: {:?}",
+                        aux_index, e
+                    ))?;
+                aux_devices.push((aux_index, aux_device));
+            }
+
+            // Program the auxiliary ports first (this also puts their pins in
+            // MPSSE GPIO mode); their handles stay claimed afterwards.
+            let mut gpio_holds: Vec<(FtdiDevice, MpsseContext)> = Vec::new();
+            for (aux_index, mut aux_device) in aux_devices {
+                let mut aux_ctx = block_on(MpsseContext::init(aux_device.as_async_mut(), 1_000_000))
+                    .map_err(|e| format!(
+                        "Failed initializing MPSSE GPIO context on interface {}: {:?}",
+                        aux_index, e
+                    ))?;
+                for spec in gpio_inits.iter().filter(|s| s.interface == aux_index) {
+                    let result = block_on(async {
+                        let mut session = aux_ctx.session(aux_device.as_async_mut())?;
+                        if spec.high_byte {
+                            session.set_gpio_high(spec.value, spec.direction).await
+                        } else {
+                            session.set_gpio_low(spec.value, spec.direction).await
+                        }
+                    });
+                    result.map_err(|e| format!(
+                        "Failed driving --init-gpio {:X}:{:X}:{:X} on interface {}: {:?}",
+                        aux_index, spec.value, spec.direction, aux_index, e
+                    ))?;
+                    log::info!(
+                        "Startup GPIO on FTDI interface {} {}: value 0x{:02X}, direction 0x{:02X}",
+                        aux_index,
+                        if spec.high_byte { "high byte" } else { "low byte" },
+                        spec.value,
+                        spec.direction
+                    );
+                }
+                gpio_holds.push((aux_device, aux_ctx));
+            }
+
+            // (Re-)initialize the JTAG MPSSE engine: the auxiliary opens
+            // above issued USB resets after our first open, so configure the
+            // engine only now to make sure its settings survive.
+            let mpsse = block_on(MpsseContext::init(device.as_async_mut(), 1_000_000))
                 .map_err(|e| format!("Failed initializing MPSSE engine context: {:?}", e))?;
 
             let mut backend = FtdiMpsseBackend {
                 device: Some(device),
-                mpsse: Some(mpsse)
+                mpsse: Some(mpsse),
+                _gpio_holds: gpio_holds,
             };
 
             let freq_hz = 1_000_000_000_u64 / 500;
             let dev_ref = backend.device.as_mut().unwrap();
-            if let Err(e) = backend.mpsse.as_mut().unwrap().set_clock(dev_ref, freq_hz as u32) {
+            let clock_result = block_on(async {
+                let mut session = backend.mpsse.as_mut().unwrap().session(dev_ref.as_async_mut())?;
+                session.set_clock(freq_hz as u32).await
+            });
+            if let Err(e) = clock_result {
                 log::error!("Failed to configure initial clock state: {:?}", e);
             }
 
@@ -112,6 +239,31 @@ impl FtdiMpsseBackend {
                 log::debug!("MPSSE JTAG lines hardware state aligned (TCK=0, TDI=1, TMS=1).");
             }
 
+            // GPIO specs that live on the JTAG interface itself (typically
+            // the FT2232 high byte, ACBUS, which is controlled by the same
+            // MPSSE engine as the JTAG signals) go out last.
+            for spec in gpio_inits.iter().filter(|s| s.interface == channel_index) {
+                let result = block_on(async {
+                    let mut session = backend.mpsse.as_mut().unwrap().session(dev_ref.as_async_mut())?;
+                    if spec.high_byte {
+                        session.set_gpio_high(spec.value, spec.direction).await
+                    } else {
+                        session.set_gpio_low(spec.value, spec.direction).await
+                    }
+                });
+                result.map_err(|e| format!(
+                    "Failed driving --init-gpio on JTAG interface {}: {:?}",
+                    channel_index, e
+                ))?;
+                log::info!(
+                    "Startup GPIO on JTAG interface {} {}: value 0x{:02X}, direction 0x{:02X}",
+                    channel_index,
+                    if spec.high_byte { "high byte" } else { "low byte" },
+                    spec.value,
+                    spec.direction
+                );
+            }
+
             Ok(backend)
         })
         .await
@@ -119,10 +271,52 @@ impl FtdiMpsseBackend {
     }
 }
 
+/// Encode a shift where every TMS bit is 0 (stays inside the current TAP
+/// state) using the MPSSE byte engine: one `0x39` block (out on -ve, in on
+/// +ve, LSB first) for the whole `tdi` slice.
+///
+/// `0x39` only clocked TDI and never touched TMS, so the TMS pad has to be
+/// actively driven low first; otherwise it keeps the level left by the
+/// previous `0x6B` bit (often high) and the TAP walks out of ShiftDR on the
+/// first TCK edge. TCK stays low (no spurious edge), TDI idles high until
+/// `0x39` drives it.
+fn build_byte_mode_cmd(tdi: &[u8]) -> Vec<u8> {
+    let mut cmd = Vec::with_capacity(tdi.len() + 9);
+    cmd.push(0x80); // Set Data Bits Low Byte: value, direction
+    cmd.push(0x02); // TCK=0, TDI=1, TMS=0 (TDO is an input)
+    cmd.push(0x0B); // direction: TCK/TDI/TMS outputs, TDO input
+    cmd.push(0x39); // Out on -ve, In on +ve (Bytes, LSB first)
+    let len_minus_1 = (tdi.len() - 1) as u16;
+    cmd.push((len_minus_1 & 0xFF) as u8);
+    cmd.push((len_minus_1 >> 8) as u8);
+    cmd.extend_from_slice(tdi);
+    cmd.push(0x87); // Send Immediate Flush
+    cmd
+}
+
+/// Encode `count` bits of a shift with the per-bit engine: one `0x6B` command
+/// (out on -ve, in on +ve, Bits) per bit. Each command byte carries TDI in
+/// bit 7 and TMS in bit 0; the sampled TDO comes back in bit 7 of the reply.
+fn build_bits_mode_cmd(tms: &[u8], tdi: &[u8], start_bit: u32, count: u32) -> Vec<u8> {
+    let mut cmd = Vec::with_capacity(count as usize * 3 + 1);
+    for i in 0..count {
+        let absolute_bit_idx = start_bit + i;
+        let byte_idx = (absolute_bit_idx / 8) as usize;
+        let bit_idx = (absolute_bit_idx % 8) as u8;
+        let tms_val = (tms[byte_idx] >> bit_idx) & 1;
+        let tdi_val = (tdi[byte_idx] >> bit_idx) & 1;
+        cmd.push(0x6B);
+        cmd.push(0x00); // Shift exactly 1 bit
+        cmd.push((tdi_val << 7) | tms_val);
+    }
+    cmd.push(0x87); // Send Immediate Flush
+    cmd
+}
+
 impl JtagController for FtdiMpsseBackend {
     async fn set_tck_period(&mut self, period_ns: u32) -> u32 {
         let period_ns = std::cmp::max(period_ns, 33); // Cap frequency safely around 30 MHz
-        let freq_hz = 1_000_000_000_u64 / (period_ns as u64);
+        let freq_hz = std::cmp::min(1_000_000_000_u64 / (period_ns as u64), 30_000_000);
         let freq_32 = freq_hz as u32;
 
         log::debug!("Clock scaling request: {} ns period -> target frequency {} Hz", period_ns, freq_32);
@@ -137,8 +331,12 @@ impl JtagController for FtdiMpsseBackend {
         let mut ctx = self.mpsse.take().expect("MPSSE context vanished");
 
         let res = tokio::task::spawn_blocking(move || {
-            match ctx.set_clock(&mut dev, freq_32) {
-                Ok(_) => Ok((dev, ctx)),
+            let result = block_on(async {
+                let mut session = ctx.session(dev.as_async_mut())?;
+                session.set_clock(freq_32).await
+            });
+            match result {
+                Ok(()) => Ok((dev, ctx)),
                 Err(e) => Err((dev, ctx, e)),
             }
         }).await;
@@ -185,8 +383,6 @@ impl JtagController for FtdiMpsseBackend {
 
             while bits_processed < bits {
                 let chunk_bits = std::cmp::min(bits - bits_processed, MPSSE_CHUNK_BITS);
-                let mut cmd_buffer = Vec::with_capacity(chunk_bits as usize * 3 + 4);
-
                 let full_bytes = (chunk_bits / 8) as usize;
                 let start_byte_offset = (bits_processed / 8) as usize;
 
@@ -200,59 +396,46 @@ impl JtagController for FtdiMpsseBackend {
                     }
                 }
 
+                let (cmd_buffer, expected_bytes_count) = if can_use_byte_mode {
+                    (
+                        build_byte_mode_cmd(&tdi_vec[start_byte_offset..(start_byte_offset + full_bytes)]),
+                        full_bytes,
+                    )
+                } else {
+                    (
+                        build_bits_mode_cmd(&tms_vec, &tdi_vec, bits_processed, chunk_bits),
+                        chunk_bits as usize,
+                    )
+                };
+
+                if let Err(e) = device.write_all(&cmd_buffer) {
+                    let msg = if can_use_byte_mode {
+                        format!("Byte block dispatch failed: {:?}", e)
+                    } else {
+                        format!("Bit string block dispatch failed: {:?}", e)
+                    };
+                    return Err((device, ctx, msg));
+                }
+
+                let mut chunk_rx = vec![0u8; expected_bytes_count];
+                let read_result = device.read_exact(&mut chunk_rx);
+
                 if can_use_byte_mode {
-                    cmd_buffer.push(0x39); // Out on -ve, In on +ve (Bytes, LSB first)
-                    let len_minus_1 = (full_bytes - 1) as u16;
-                    cmd_buffer.push((len_minus_1 & 0xFF) as u8);
-                    cmd_buffer.push((len_minus_1 >> 8) as u8);
-                    cmd_buffer.extend_from_slice(&tdi_vec[start_byte_offset..(start_byte_offset + full_bytes)]);
-                    cmd_buffer.push(0x87); // Send Immediate Flush
-
-                    if let Err(e) = device.write_all(&cmd_buffer) {
-                        return Err((device, ctx, format!("Byte block dispatch failed: {:?}", e)));
-                    }
-
-                    let mut chunk_rx = vec![0u8; full_bytes];
-                    if let Err(e) = device.read_exact(&mut chunk_rx) {
+                    if let Err(e) = read_result {
                         return Err((device, ctx, format!("Incomplete byte response capture: {:?}", e)));
                     }
-
                     finished_tdo[start_byte_offset..(start_byte_offset + full_bytes)].copy_from_slice(&chunk_rx);
                 } else {
-                    let mut expected_bytes_count = 0;
-
-                    for i in 0..chunk_bits {
-                        let absolute_bit_idx = bits_processed + i;
-                        let byte_idx = (absolute_bit_idx / 8) as usize;
-                        let bit_idx = (absolute_bit_idx % 8) as u8;
-                        let tms_val = (tms_vec[byte_idx] >> bit_idx) & 1;
-                        let tdi_val = (tdi_vec[byte_idx] >> bit_idx) & 1;
-                        let pin_data = (tdi_val << 7) | tms_val;
-
-                        cmd_buffer.push(0x6B); // Out on -ve, In on +ve (Bits)
-                        cmd_buffer.push(0x00); // Shift exactly 1 bit
-                        cmd_buffer.push(pin_data);
-                        expected_bytes_count += 1;
-                    }
-
-                    cmd_buffer.push(0x87); // Send Immediate Flush
-
-                    if let Err(e) = device.write_all(&cmd_buffer) {
-                        return Err((device, ctx, format!("Bit string block dispatch failed: {:?}", e)));
-                    }
-
-                    let mut rx_buf = vec![0u8; expected_bytes_count];
-                    if let Err(e) = device.read_exact(&mut rx_buf) {
+                    if let Err(e) = read_result {
                         return Err((device, ctx, format!("Incomplete bit stream capture: {:?}", e)));
                     }
-
                     for i in 0..chunk_bits {
                         let absolute_bit_idx = bits_processed + i;
                         let byte_idx = (absolute_bit_idx / 8) as usize;
                         let bit_idx = (absolute_bit_idx % 8) as u8;
 
                         // Single-bit commands return the sampled TDO value inside Bit 7 (MSB)
-                        let tdo_val = (rx_buf[i as usize] >> 7) & 1;
+                        let tdo_val = (chunk_rx[i as usize] >> 7) & 1;
                         finished_tdo[byte_idx] |= tdo_val << bit_idx;
                     }
                 }
@@ -274,17 +457,13 @@ impl JtagController for FtdiMpsseBackend {
                 log::trace!("[XVC SHIFT COMPLETE] Network socket payload synchronized. Array (hex): {:02x?}", &finished_tdo[0..std::cmp::min(finished_tdo.len(), 16)]);
 
                 if finished_tdo.len() >= 4 {
-                    let mut realigned_bytes = [0u8; 4];
-                    for idx in 0..4 {
-                        let mut mirrored = 0u8;
-                        for bit in 0..8 {
-                            if ((finished_tdo[idx] >> bit) & 1) > 0 {
-                                mirrored |= 1 << (7 - bit);
-                            }
-                        }
-                        realigned_bytes[idx] = mirrored;
-                    }
-                    let parsed_signature = u32::from_be_bytes(realigned_bytes);
+                    // XVC packs the TDO vector in shift order: byte 0 bit 0 is
+                    // the first shifted-out bit. A JTAG IDCODE also shifts out
+                    // LSB first, so the first four bytes read as a little
+                    // endian u32 (e.g. 0x5BA00477 for a ZynqMP TAP).
+                    let mut first_word = [0u8; 4];
+                    first_word.copy_from_slice(&finished_tdo[0..4]);
+                    let parsed_signature = u32::from_le_bytes(first_word);
                     log::trace!("  [CORE LOGIC ANALYZER] Extracted Scan Chain IDCODE token: 0x{:08X}", parsed_signature);
                 }
                 Ok(())
@@ -300,10 +479,74 @@ impl JtagController for FtdiMpsseBackend {
 }
 
 // Note:
-// We do not implement explicit unit tests inside this module because ftdi-nusb
-// relies directly on live hardware enumeration and physical USB file descriptor
-// endpoints. Fully mocking the asynchronous USB sub-layers and register queues
-// would add excessive, brittle complexity. Full operational reliability is
-// already guaranteed by unit tests on the abstract protocol layers
-// (xvc_server.rs) and the thoroughly verified internals of the underlying
-// ftdi-nusb driver crate.
+// The USB transport itself (ftdi-nusb, live enumeration, physical endpoints)
+// is deliberately not mocked here. The command encoders above are pure and
+// unit-tested; the abstract XVC protocol layer is tested in xvc_server.rs
+// against a mock JtagController; end-to-end reliability additionally comes
+// from verified hardware runs (see the project README / repo skill).
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn byte_mode_block_pins_exact_mpsse_encoding() {
+        // TMS pad forced low, then one 0x39 block streaming TDI LSB first.
+        assert_eq!(
+            build_byte_mode_cmd(&[0xA5, 0x5A]),
+            vec![0x80, 0x02, 0x0B, 0x39, 0x01, 0x00, 0xA5, 0x5A, 0x87]
+        );
+        // Length field is (n - 1), u16 little endian.
+        assert_eq!(
+            build_byte_mode_cmd(&[0xFF]),
+            vec![0x80, 0x02, 0x0B, 0x39, 0x00, 0x00, 0xFF, 0x87]
+        );
+        let long = vec![0x5Au8; 300];
+        let cmd = build_byte_mode_cmd(&long);
+        assert_eq!(cmd[4] as u16 + ((cmd[5] as u16) << 8), 299);
+    }
+
+    #[test]
+    fn bits_mode_block_pins_exact_mpsse_encoding() {
+        // One 0x6B per bit, LSB-first through the payload: the command byte
+        // carries TDI in bit 7 and TMS in bit 0 (FTDI AN_108, "Clock Data
+        // to/from TMS Pin").
+        let tms = [0b0000_0011u8];
+        let tdi = [0b1000_0001u8];
+        assert_eq!(
+            build_bits_mode_cmd(&tms, &tdi, 0, 8),
+            vec![
+                0x6B, 0x00, 0x81, // bit0: tdi=1 tms=1
+                0x6B, 0x00, 0x01, // bit1: tdi=0 tms=1
+                0x6B, 0x00, 0x00, // bit2: tdi=0 tms=0
+                0x6B, 0x00, 0x00, // bit3
+                0x6B, 0x00, 0x00, // bit4
+                0x6B, 0x00, 0x00, // bit5
+                0x6B, 0x00, 0x00, // bit6
+                0x6B, 0x00, 0x80, // bit7: tdi=1 tms=0
+                0x87,
+            ]
+        );
+        // Zero bits still produce a valid flush-only block (no 0x6B).
+        assert_eq!(build_bits_mode_cmd(&[0], &[0], 0, 0), vec![0x87]);
+    }
+
+    #[test]
+    fn bits_mode_reads_absolute_bit_indices_across_byte_bounds() {
+        // Start mid-vector at bit 6: bits 6/7 come from byte 0, bits 8/9 from
+        // byte 1. Getting this offset wrong silently shifts the wrong payload
+        // bits whenever a chunk does not start on a byte boundary.
+        let tms = [0b0100_0000u8, 0b0000_0010u8];
+        let tdi = [0b0100_0000u8, 0b1000_0001u8];
+        let cmd = build_bits_mode_cmd(&tms, &tdi, 6, 4);
+        assert_eq!(
+            cmd,
+            vec![
+                0x6B, 0x00, 0x81, // bit6:  tdi=1 tms=1
+                0x6B, 0x00, 0x00, // bit7:  tdi=0 tms=0
+                0x6B, 0x00, 0x80, // bit8:  byte1 bit0, tdi=1 tms=0
+                0x6B, 0x00, 0x01, // bit9:  byte1 bit1, tdi=0 tms=1
+                0x87,
+            ]
+        );
+    }
+}

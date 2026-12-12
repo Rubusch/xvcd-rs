@@ -27,9 +27,12 @@ async fn main() -> std::io::Result<()> {
     env_logger::init();
     let args = CliArgs::parse();
 
+    let mut gpio_inits = args.init_gpio.clone();
+    gpio_inits.extend(args.init_gpio_high.iter().cloned());
+
     let mut hardware = match args.mode {
         BackendMode::Mpsse => {
-            match FtdiMpsseBackend::new(args.vid, args.pid, args.channel).await {
+            match FtdiMpsseBackend::new(args.vid, args.pid, args.channel, gpio_inits).await {
                 Ok(hw) => HardwareBackend::Mpsse(hw),
                 Err(e) => {
                     eprintln!("Fatal MPSSE Hardware Initialization Failure: {}", e);
