@@ -30,7 +30,7 @@ impl XvcServer {
     }
 
     pub async fn run<T: JtagController + 'static>(&self, hardware: &mut T) -> std::io::Result<()> {
-        info!("mini-xvcd async server listening for connections...");
+        info!("xvcd-rs async server listening for connections...");
 
         loop {
             match self.listener.accept().await {

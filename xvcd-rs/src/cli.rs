@@ -7,7 +7,7 @@ pub enum BackendMode {
 }
 
 #[derive(Parser, Debug, Clone)]
-#[command(name = "mini-xvcd", version, about = "Xilinx Virtual Cable Daemon in Rust", long_about = None)]
+#[command(name = "xvcd-rs", version, about = "Xilinx Virtual Cable Daemon in Rust", long_about = None)]
 pub struct CliArgs {
     #[arg(short = 'P', long, default_value = "2542")]
     pub port: u16,
@@ -37,7 +37,7 @@ mod tests {
 
     #[test]
     fn test_cli_default_argument_fallback() {
-        let args = CliArgs::try_parse_from(["mini-xvcd"]);
+        let args = CliArgs::try_parse_from(["xvcd-rs"]);
         assert!(args.is_ok());
 
         let config = args.unwrap();
@@ -51,7 +51,7 @@ mod tests {
     #[test]
     fn test_cli_custom_hex_and_port_parsing_long() {
         let args = CliArgs::try_parse_from([
-            "mini-xvcd",
+            "xvcd-rs",
             "--port", "3000",
             "--vid", "0xabcd",
             "--pid", "1234",
@@ -71,7 +71,7 @@ mod tests {
     #[test]
     fn test_cli_custom_hex_and_port_parsing_long_hex() {
         let args = CliArgs::try_parse_from([
-            "mini-xvcd",
+            "xvcd-rs",
             "--port", "3000",
             "--vid", "0xabcd",
             "--pid", "0x1234",
@@ -91,7 +91,7 @@ mod tests {
     #[test]
     fn test_cli_custom_hex_and_port_parsing_short() {
         let args = CliArgs::try_parse_from([
-            "mini-xvcd",
+            "xvcd-rs",
             "-P", "3000",
             "-v", "0xabcd",
             "-p", "1234",
@@ -111,8 +111,8 @@ mod tests {
     #[test]
     fn test_cli_hex_parsing_variations() {
         // Verify both standard raw hex strings and 0x-prefixed variants evaluate identically
-        let args_raw = CliArgs::try_parse_from(["mini-xvcd", "--vid", "0403", "--pid", "6011"]);
-        let args_prefix = CliArgs::try_parse_from(["mini-xvcd", "--vid", "0x0403", "--pid", "0x6011"]);
+        let args_raw = CliArgs::try_parse_from(["xvcd-rs", "--vid", "0403", "--pid", "6011"]);
+        let args_prefix = CliArgs::try_parse_from(["xvcd-rs", "--vid", "0x0403", "--pid", "0x6011"]);
 
         assert!(args_raw.is_ok());
         assert!(args_prefix.is_ok());
@@ -124,7 +124,7 @@ mod tests {
     #[test]
     fn test_cli_short_flags_combination() {
         let args = CliArgs::try_parse_from([
-            "mini-xvcd",
+            "xvcd-rs",
             "-P", "9000",
             "-v", "0403",
             "-p", "6010",
@@ -141,7 +141,7 @@ mod tests {
 
     #[test]
     fn test_cli_invalid_hex_rejection() {
-        let args = CliArgs::try_parse_from(["mini-xvcd", "--vid", "not_a_hex_value"]);
+        let args = CliArgs::try_parse_from(["xvcd-rs", "--vid", "not_a_hex_value"]);
         assert!(args.is_err());
 
         let err_msg = args.unwrap_err().to_string();
@@ -150,13 +150,13 @@ mod tests {
 
     #[test]
     fn test_cli_invalid_port_rejection() {
-        let args = CliArgs::try_parse_from(["mini-xvcd", "--port", "70000"]); // Port value out of u16 range
+        let args = CliArgs::try_parse_from(["xvcd-rs", "--port", "70000"]); // Port value out of u16 range
         assert!(args.is_err());
     }
 
     #[test]
     fn test_cli_invalid_mode_rejection() {
-        let args = CliArgs::try_parse_from(["mini-xvcd", "--mode", "unknown_mode"]);
+        let args = CliArgs::try_parse_from(["xvcd-rs", "--mode", "unknown_mode"]);
         assert!(args.is_err());
     }
 }

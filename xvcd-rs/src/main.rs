@@ -1,12 +1,12 @@
 use clap::Parser;
-use mini_xvcd::{CliArgs, BackendMode, FtdiMpsseBackend, FtdiBitbangBackend, xvc_server::XvcServer};
+use xvcd_rs::{CliArgs, BackendMode, FtdiMpsseBackend, FtdiBitbangBackend, xvc_server::XvcServer};
 
 enum HardwareBackend {
     Mpsse(FtdiMpsseBackend),
     Bitbang(FtdiBitbangBackend),
 }
 
-impl mini_xvcd::JtagController for HardwareBackend {
+impl xvcd_rs::JtagController for HardwareBackend {
     async fn set_tck_period(&mut self, period_ns: u32) -> u32 {
         match self {
             HardwareBackend::Mpsse(b) => b.set_tck_period(period_ns).await,
@@ -49,14 +49,14 @@ async fn main() -> std::io::Result<()> {
     };
 
     let server = XvcServer::new(args.port).await?;
-    println!("mini-xvcd server initialization complete. Listening on port {}...", args.port);
+    println!("xvcd-rs server initialization complete. Listening on port {}...", args.port);
 
     server.run(&mut hardware).await
 }
 
 #[cfg(test)]
 mod tests {
-    use mini_xvcd::JtagController;
+    use xvcd_rs::JtagController;
 
     struct DummyBackend {
         last_period: u32,
